@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Chat & Fichiers P2P — Démo Nuit de l'Info</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      max-width: 600px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      background: #f4f6f8;
+      color: #333;
+    }
+    h1 { font-size: 1.2rem; text-align: center; }
+    #status {
+      font-size: 0.9rem;
+      padding: 0.75rem;
+      border-radius: 8px;
+      background: #ffcdd2;
+      color: #c62828;
+      margin-bottom: 1rem;
+      text-align: center;
+      font-weight: bold;
+      transition: all 0.3s ease;
+    }
+    #status.connected { background: #c8e6c9; color: #2e7d32; }
+    #messages {
+      height: 350px;
+      overflow-y: auto;
+      background: white;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      padding: 1rem;
+      margin-bottom: 1rem;
+    }
+    .msg { margin: 0.5rem 0; font-size: 0.95rem; }
+    .msg .from { font-weight: bold; color: #1565c0; }
+    .msg.mine .from { color: #2e7d32; }
+    .msg.system { color: #888; font-style: italic; font-size: 0.85rem; text-align: center; margin: 1rem 0; }
+    .msg a { color: #1565c0; text-decoration: underline; word-break: break-all; }
+    
+    form { display: flex; gap: 0.5rem; align-items: center; }
+    input[type="text"] {
+      flex: 1;
+      padding: 0.75rem;
+      border: 1px solid #ccc;
+      border-radius: 8px;
+      font-size: 1rem;
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: #1565c0; }
+    button {
+      padding: 0.75rem 1.2rem;
+      border: none;
+      border-radius: 8px;
+      background: #1565c0;
+      color: white;
+      font-weight: bold;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+    button:hover { background: #0d47a1; }
+    
+    /* Bouton fichier personnalisé */
+    .file-label {
+      background: #e0e0e0;
+      color: #333;
+      padding: 0.75rem 1rem;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 1.2rem;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.2s;
+    }
+    .file-label:hover { background: #d5d5d5; }
+    #fileInput { display: none; }
+  </style>
+</head>
+<body>
+  <h1>💬 Chat & Fichiers P2P</h1>
+  <div id="status">Connexion en cours…</div>
+  <div id="messages"></div>
+  
+  <form id="form">
+    <label for="fileInput" class="file-label" title="Envoyer un fichier">📎</label>
+    <input type="file" id="fileInput" />
+    <button type="button" id="voiceBtn" class="file-label" title="Message vocal">🎤</button>
+    <button type="button" id="callBtn" class="file-label" title="Appel vocal">📞</button>
+    <input type="text" id="input" placeholder="Écrivez un message…" autocomplete="off" />
+    <button type="submit">Envoyer</button>
+  </form>
+
+  <script type="module">
+    // Importation de Trystero (version standard, plus rapide)
+    import { joinRoom } from 'https://esm.sh/trystero@0.21.0/nostr';
+    
+    const ROOM = 'nuit-info-demo-2025';
+    const APP_ID = 'nuit-info-demo';
+
+    const statusEl = document.getElementById('status');
+    const messagesEl = document.getElementById('messages');
+    const form = document.getElementById('form');
+    const input = document.getElementById('input');
+    const fileInput = document.getElementById('fileInput');
+    const voiceBtn = document.getElementById('voiceBtn');
+    const callBtn = document.getElementById('callBtn');
+
+    // Rejoindre la salle
+    const room = joinRoom({ appId: APP_ID }, ROOM);
+
+    // Création des canaux P2P
+    const [sendMessage, getMessage] = room.makeAction('chat');
+    const [sendFile, getFile] = room.makeAction('file'); // Canal pour les fichiers
+    const [sendVoice, getVoice] = room.makeAction('voice'); // Canal pour les messages vocaux
+
+    let localStream = null;          // micro de l'appel en cours
+    const remoteAudios = {};         // audio des pairs en appel
+
+    const myId = room.selfId ? room.selfId.slice(0, 4) : 'Moi';
+
+    // Mise à jour du statut
+    function updateStatus() {
+      const count = Object.keys(room.getPeers()).length;
+      if (count > 0) {
+        statusEl.textContent = `Connecté — ${count + 1} personne(s) dans la salle`;
+        statusEl.classList.add('connected');
+      } else {
+        statusEl.textContent = 'Seul dans la salle — ouvrez une autre fenêtre';
+        statusEl.classList.remove('connected');
+      }
+    }
+
+    // Événements de connexion
+    room.onPeerJoin(peerId => {
+      if (localStream) room.addStream(localStream, peerId); // appel en cours : on inclut le nouveau pair
+      updateStatus();
+      addSystemMessage(`🟢 Un pair a rejoint (${peerId.slice(0, 4)})`);
+    });
+
+    room.onPeerLeave(peerId => {
+      if (remoteAudios[peerId]) { remoteAudios[peerId].srcObject = null; delete remoteAudios[peerId]; }
+      updateStatus();
+      addSystemMessage(`🔴 Un pair est parti (${peerId.slice(0, 4)})`);
+    });
+
+    // --- RÉCEPTION DES MESSAGES ---
+    getMessage((data, peerId) => {
+      addMessage(data.text, peerId.slice(0, 4), false);
+    });
+
+    // --- RÉCEPTION DES FICHIERS ---
+    // Les données arrivent en Uint8Array ; le nom et le type sont dans "meta"
+    getFile((data, peerId, meta) => {
+      const name = (meta && meta.name) || 'fichier';
+      const blob = new Blob([data], { type: (meta && meta.type) || 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      
+      // On affiche un lien de téléchargement dans le chat
+      const htmlContent = `<a href="${url}" target="_blank" download="${name}">📥 Télécharger ${name}</a>`;
+      addMessage(htmlContent, peerId.slice(0, 4), false, true);
+    });
+
+    // --- ENVOI D'UN MESSAGE ---
+    form.addEventListener('submit', e => {
+      e.preventDefault();
+      const text = input.value.trim();
+      if (!text) return;
+      sendMessage({ text });
+      addMessage(text, myId, true);
+      input.value = '';
+    });
+
+    // --- ENVOI D'UN FICHIER ---
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      addSystemMessage(`Envoi du fichier ${file.name} en cours...`);
+      // Le nom et le type sont envoyés dans "meta"
+      sendFile(file, null, { name: file.name, type: file.type });
+      
+      // On affiche aussi le fichier qu'on vient d'envoyer
+      const url = URL.createObjectURL(file);
+      const htmlContent = `<a href="${url}" target="_blank" download="${file.name}">📥 ${file.name}</a>`;
+      addMessage(htmlContent, myId, true, true);
+
+      // On réinitialise l'input pour pouvoir renvoyer le même fichier plus tard
+      fileInput.value = '';
+    });
+
+    // --- RÉCEPTION DES MESSAGES VOCAUX ---
+    getVoice((data, peerId, meta) => {
+      const blob = new Blob([data], { type: (meta && meta.type) || 'audio/webm' });
+      const url = URL.createObjectURL(blob);
+      addMessage(`<audio controls src="${url}"></audio>`, peerId.slice(0, 4), false, true);
+    });
+
+    // --- ENVOI D'UN MESSAGE VOCAL (clic = démarrer, re-clic = envoyer) ---
+    let recorder = null;
+    voiceBtn.addEventListener('click', async () => {
+      if (recorder) { recorder.stop(); return; }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const chunks = [];
+        recorder = new MediaRecorder(stream);
+        recorder.ondataavailable = e => chunks.push(e.data);
+        recorder.onstop = () => {
+          stream.getTracks().forEach(t => t.stop());
+          const blob = new Blob(chunks, { type: recorder.mimeType });
+          recorder = null;
+          voiceBtn.textContent = '🎤';
+          sendVoice(blob, null, { type: blob.type });
+          const url = URL.createObjectURL(blob);
+          addMessage(`<audio controls src="${url}"></audio>`, myId, true, true);
+        };
+        recorder.start();
+        voiceBtn.textContent = '⏹️';
+      } catch (err) {
+        addSystemMessage('Micro inaccessible : ' + err.message);
+      }
+    });
+
+    // --- APPEL VOCAL ---
+    room.onPeerStream((stream, peerId) => {
+      const audio = new Audio();
+      audio.srcObject = stream;
+      audio.play();
+      remoteAudios[peerId] = audio;
+      addSystemMessage(`📞 Appel avec ${peerId.slice(0, 4)}`);
+    });
+
+    callBtn.addEventListener('click', async () => {
+      if (localStream) {
+        room.removeStream(localStream);
+        localStream.getTracks().forEach(t => t.stop());
+        localStream = null;
+        callBtn.textContent = '📞';
+        addSystemMessage('Appel terminé');
+        return;
+      }
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        room.addStream(localStream);
+        callBtn.textContent = '🔴';
+        addSystemMessage('Appel démarré');
+      } catch (err) {
+        addSystemMessage('Micro inaccessible : ' + err.message);
+      }
+    });
+
+    // --- FONCTIONS D'AFFICHAGE ---
+    
+    // Ajout d'un message (texte ou fichier)
+    function addMessage(content, from, mine, isHtml = false) {
+      const div = document.createElement('div');
+      div.className = 'msg' + (mine ? ' mine' : '');
+      
+      // Si c'est du HTML (un lien de fichier), on l'insère tel quel. Sinon, on sécurise.
+      const safeContent = isHtml ? content : escapeHtml(content);
+      div.innerHTML = `<span class="from">${mine ? 'Moi' : from} :</span> ${safeContent}`;
+      
+      messagesEl.appendChild(div);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function addSystemMessage(text) {
+      const div = document.createElement('div');
+      div.className = 'msg system';
+      div.textContent = text;
+      messagesEl.appendChild(div);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+    
+    updateStatus();
+  </script>
+</body>
+</html>
